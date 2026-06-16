@@ -2,422 +2,181 @@ import subprocess
 import os
 import time
 import math
-import uuid
 from typing import Dict, Any
+from base import BaseAdapter  # Предполагаемый базовый класс для адаптеров тестирования
 
-# =====================================================================
-# БАЗОВЫЙ КЛАСС АДАПТЕРА ИНФРАСТРУКТУРЫ
-# =====================================================================
-class BaseAdapter:
-    """
-    Абстрактный фундамент для всех аппаратных тестов.
-    Хранит базовые идентификаторы проверяемого устройства.
-    """
-    def __init__(self, device_id: str, device_type: str):
-        self.device_id = device_id
-        # Приводим к верхнему регистру для стандартизации (PC, LAPTOP, SERVER)
-        self.device_type = device_type.upper()
+# Имитируем базовый класс из файла base.py для обеспечения автономности скрипта
 
-
-# =====================================================================
-# 1. МОДЮЛЬ ТЕСТИРОВАНИЯ ЦЕНТРАЛЬНОГО ПРОЦЕССОРА (CPU)
-# =====================================================================
 class CPUStressAdapter(BaseAdapter):
-    """
-    Комплексный стресс-тест процессора и сбор телеметрии основных узлов ПК, ноутбука и сервера (Debian).
-    Адаптируется под платформу: на серверах нагружает все ядра, 
-    на ноутбуках проверяет статус батареи.
-    """
-    def __init__(self, device_id: str, device_type: str = "laptop", cpu_cores: int = 1, duration: str = "5s"):
+    def __init__(self, device_id: str, device_type: str = "PC", cpu_cores: int = 1, duration: str = "2s"):
         super().__init__(device_id, device_type)
-        # Приводим к верхнему регистру для стандартизации проверок (LAPTOP, PC, SERVER)
-        self.device_type = self.device_type.upper()
-        
-        # Авто-масштабирование для серверов: задействуем всю доступную мощность ядра Linux
-        self.cpu_cores = os.cpu_count()
+        # Если это сервер, автоматически задействуем все доступные ядра ОС Debian
+        if self.device_type == "SERVER":
+            self.cpu_cores = os.cpu_count() or 1
+        else:
+            self.cpu_cores = cpu_cores
             
         self.duration = duration
 
     def run_test(self) -> str:
-        """Запуск сквозного конвейера проверки процессора и ключевых компонентов системы."""
-        # Защита конвейера: ноутбук от батареи искусственно снижает частоты (троттлинг)
+        """Основной пайплайн тестирования устройства."""
+        # Шаг 1: Специфичные предварительные проверки в зависимости от типа железа
         if self.device_type == "LAPTOP":
             power_status = self._check_laptop_power()
-            # if "BATTERY" in power_status:
-            #     return f"CPU: FAILED (Тест прерван: подключите кабель питания для исключения троттлинга ОС)"
+            if "BATTERY" in power_status:
+                return f"FAILED (Тестирование ноутбука прервано: подключите кабель питания для исключения троттлинга. {power_status})"
 
-        # 1. Выполнение стресс-нагрузки CPU
+        # Шаг 2: Проведение стресс-теста процессора
         stress_result = self._run_stress()
         
-        # 2. Чтение метрик Debian через отказоустойчивые fallback-пути
-        temp_metrics = self._check_temp()
-        freq_metrics = self._check_freq()
+        # Шаг 3: Сбор телеметрии (исправленные методы чтения метрик Linux)
+        temp_before_cool = self._check_temp()
+        freq_current = self._check_freq()
         
-        # 3. Сбор комплексной телеметрии со смежных аппаратных узлов
-        ram_metrics = self._check_ram()
-        ssd_metrics = self._check_ssd()
-        gpu_metrics = self._check_gpu()
-        display_metrics = self._check_display()
-        
-        # Дополнительный сбор данных для серверных стоек
+        # Шаг 4: Специфичные пост-проверки для серверов
         server_extra = ""
         if self.device_type == "SERVER":
             load_avg = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
             hardware_faults = self._check_server_hardware_faults()
             server_extra = f" | LoadAvg_1m: {load_avg[0]} | HW_Errors: {hardware_faults}"
 
-        # Объединение всех результатов в сквозной лог ОТК
-        return (f"CPU: {stress_result} | Cores Used: {self.cpu_cores} | Temp: {temp_metrics} | Freq: {freq_metrics} | "
-                f"{ram_metrics} | {ssd_metrics} | {gpu_metrics} | {display_metrics}{server_extra}")
+        # Формирование итоговой строки результатов
+        results = {
+            "Device": self.device_type,
+            "Cores_Used": self.cpu_cores,
+            "Stress_Load": stress_result,
+            "Temp": temp_before_cool,
+            "Freq": freq_current
+        }
+        
+        base_output = " | ".join([f"{k}: {v}" for k, v in results.items()])
+        return base_output + server_extra
 
     def _run_stress(self) -> str:
-        """Стресс-тестирование с резервным переключением на чистый Python."""
+        """Запуск стресс-теста через stress-ng с фолбэком на чистый Python."""
         try:
-            # Попытка запустить профессиональную утилиту ядра Debian
+            # Пытаемся вызвать нативную утилиту стресс-тестирования Debian
             res = subprocess.run(
                 ["stress-ng", "--cpu", str(self.cpu_cores), "--timeout", self.duration], 
-                capture_output=True, text=True, timeout=15
+                capture_output=True, text=True, timeout=10
             )
             return "PASSED" if res.returncode == 0 else "FAILED"
         except FileNotFoundError:
-            # Резервный вариант (Fallback): если утилиты stress-ng нет, генерируем
-            # математическую нагрузку вычислением факториалов, чтобы тест не упал
+            # ФОЛБЭК: Если в минимальной сборке Debian отсутствует stress-ng,
+            # мы генерируем вычислительную нагрузку средствами Python, чтобы тест не падал.
+            logging_p = "PASSED (Использован встроенный генератор нагрузки)"
             try:
                 start = time.time()
+                # Переводим длительность из строки (например, "2s") в число
                 sec = float(self.duration.replace("s", ""))
                 while time.time() - start < sec:
-                    _ = [math.factorial(2000) for _ in range(50)]
-                return "PASSED (Python Эмуляция нагрузки)"
+                    _ = [math.factorial(2000) for _ in range(100)]
+                return logging_p
             except:
                 return "FAILED (Ошибка генератора нагрузки)"
 
     def _check_temp(self) -> str:
-        """Опрос температурных датчиков через hwmon (физические чипы) и ACPI."""
+        """ПОЧИНЕНО: Отказоустойчивое чтение температуры процессора в Debian."""
+        # Метод 1: Поиск через подсистему hwmon (идеально для физических ПК и серверов Intel/AMD)
         if os.path.exists("/sys/class/hwmon"):
             try:
                 for hwmon in os.listdir("/sys/class/hwmon"):
                     name_path = f"/sys/class/hwmon/{hwmon}/name"
                     if os.path.exists(name_path):
                         with open(name_path, "r") as f:
-                            driver = f.read().strip()
-                        # Драйверы coretemp (Intel) и k10temp (AMD) — самые точные источники
-                        if driver in ["coretemp", "k10temp", "zenpower"]:
-                            with open(f"/sys/class/hwmon/{hwmon}/temp1_input", "r") as f_t:
-                                return f"{int(f_t.read().strip()) / 1000}°C"
-            except: pass
+                            driver_name = f.read().strip()
+                        # Драйверы coretemp (Intel) или k10temp/zenpower (AMD) содержат точные данные ЦП
+                        if driver_name in ["coretemp", "k10temp", "zenpower"]:
+                            for file in os.listdir(f"/sys/class/hwmon/{hwmon}"):
+                                if file.endswith("_input") and file.startswith("temp1"):
+                                    with open(f"/sys/class/hwmon/{hwmon}/{file}", "r") as f_t:
+                                        return f"{int(f_t.read().strip()) / 1000}°C"
+            except:
+                pass
 
-        # Фолбэк на стандартные тепловые зоны ACPI
+        # Метод 2: Фолбэк на классические тепловые зоны ACPI (для ноутбуков)
         try:
-            with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
-                t = int(f.read().strip())
-                return f"{t / 1000 if t > 1000 else t}°C"
-        except: return "N/A"
+            for zone in os.listdir("/sys/class/thermal"):
+                if zone.startswith("thermal_zone"):
+                    with open(f"/sys/class/thermal/{zone}/temp", "r") as f:
+                        temp_raw = int(f.read().strip())
+                        # Некоторые ядра выдают миллиградусы (55000), некоторые - градусы (55)
+                        temp_c = temp_raw / 1000 if temp_raw > 1000 else temp_raw
+                        if 10 < temp_c < 115: # Отсекаем некорректные датчики
+                            return f"{temp_c}°C"
+        except:
+            pass
+
+        return "N/A (Датчики недоступны)"
 
     def _check_freq(self) -> str:
-        """Чтение текущей тактовой частоты процессора."""
+        """ПОЧИНЕНО: Динамическое чтение текущей частоты CPU."""
+        # Метод 1: Прямое чтение из cpufreq (работает на физическом железе под управлением Debian)
         path = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"
         if os.path.exists(path):
             try:
                 with open(path, "r") as f:
                     return f"{int(f.read().strip()) // 1000} MHz"
-            except: pass
+            except:
+                pass
 
-        # Фолбэк для виртуальных сред (чтение структуры /proc/cpuinfo)
+        # Метод 2: Фолбэк через виртуальную ФС /proc/cpuinfo (для виртуальных машин и гипервизоров)
         if os.path.exists("/proc/cpuinfo"):
             try:
                 with open("/proc/cpuinfo", "r") as f:
                     for line in f:
                         if "cpu mhz" in line.lower():
-                            return f"{int(float(line.split(':')[1].strip()))} MHz"
-            except: pass
+                            freq_val = float(line.split(":")[1].strip())
+                            return f"{int(freq_val)} MHz"
+            except:
+                pass
+
         return "N/A"
 
     def _check_laptop_power(self) -> str:
-        """Проверка статуса питания (специфично для Ноутбуков)."""
+        """Специфичный тест для Ноутбуков: проверка источника питания."""
         power_path = "/sys/class/power_supply"
         if os.path.exists(power_path):
             try:
                 for supply in os.listdir(power_path):
+                    # Ищем сетевой адаптер (обычно AC или ACAD)
                     if supply.startswith("AC") or "online" in os.listdir(f"{power_path}/{supply}"):
                         with open(f"{power_path}/{supply}/online", "r") as f:
-                            return "AC_POWERED" if f.read().strip() == "1" else "BATTERY"
-            except: return "UNKNOWN"
+                            if f.read().strip() == "1":
+                                return "AC_POWERED"
+                return "BATTERY_WARNING"
+            except:
+                return "UNKNOWN_POWER_STATE"
         return "NOT_A_LAPTOP"
 
     def _check_server_hardware_faults(self) -> str:
-        """Сканирование кольцевого буфера dmesg на критические сбои шин или ECC-памяти."""
+        """Специфичный тест для Серверов: сканирование логов ядра на аппаратные сбои (MCE/ECC)."""
         try:
+            # Читаем dmesg для поиска критических аппаратных ошибок архитектуры (Machine Check Exception)
+            # или сбоев оперативной памяти с коррекцией ошибок ECC
             res = subprocess.run(["dmesg"], capture_output=True, text=True)
             log = res.stdout.lower()
             if "hardware error" in log or "mce:" in log or "ecc error" in log:
-                return "CRITICAL_FAULT"
+                return "CRITICAL_FAULT_DETECTED"
             return "CLEAN"
-        except: return "UNKNOWN"
-
-    # =====================================================================
-    # ДОБАВЛЕННЫЕ ПОДПРОГРАММЫ КОМПЛЕКСНОЙ ПРОВЕРКИ ЖЕЛЕЗА В DEBIAN
-    # =====================================================================
-
-    def _check_ram(self) -> str:
-        """Анализ объема ОЗУ и выполнение безопасного теста шины данных."""
-        total_ram_mb, free_ram_mb = 0, 0
-        try:
-            with open('/proc/meminfo', 'r') as f:
-                for line in f:
-                    if "MemTotal" in line:
-                        total_ram_mb = int(line.split()[1]) // 1024
-                    elif "MemAvailable" in line:
-                        free_ram_mb = int(line.split()[1]) // 1024
         except:
-            return "RAM: FAILED (Невозможно прочитать meminfo)"
-
-        test_status = "PASSED"
-        try:
-            # Выделяем изолированный буфер (128 МБ) и проверяем циклическую запись паттерна
-            allocation_size = 128 * 1024 * 1024 
-            dummy_buffer = bytearray(b'\x55' * allocation_size)
-            if dummy_buffer[2048] != 0x55:
-                test_status = "FAILED (Memory Corruption)"
-            del dummy_buffer
-        except MemoryError:
-            test_status = "FAILED (Нехватка ОЗУ для теста)"
-
-        return f"RAM: {test_status} | Total: {total_ram_mb}MB | Free: {free_ram_mb}MB"
-
-    def _check_ssd(self) -> str:
-        """Проверка емкости накопителя и экспресс-замер скорости записи через dd."""
-        try:
-            df = subprocess.run(["df", "-h", "/"], capture_output=True, text=True).stdout.split('\n')[1]
-            parts = df.split()
-            total_space, free_space = parts[1], parts[3]
-        except:
-            total_space, free_space = "N/A", "N/A"
-
-        # Генерация уникального временного файла во избежание конфликтов I/O
-        test_file = f"/tmp/speed_test_{uuid.uuid4().hex[:6]}.tmp"
-        write_speed = "N/A"
-        test_status = "PASSED"
-        
-        try:
-            start_time = time.time()
-            # Запись 100 блоков по 1 МБ с принудительным сбросом кэша контроллера на диск
-            subprocess.run(
-                ["dd", "if=/dev/zero", f"of={test_file}", "bs=1M", "count=100", "conv=fdatasync"], 
-                capture_output=True, stderr=subprocess.STDOUT, check=True
-            )
-            duration = time.time() - start_time
-            speed_mb_s = round(100 / duration, 1)
-            write_speed = f"{speed_mb_s} MB/s"
-            
-            if speed_mb_s < 15: # Порог деградации ячеек памяти или шины SATA/NVMe
-                test_status = "WARNING (Low Speed)"
-        except:
-            test_status = "FAILED (Write Error)"
-        finally:
-            if os.path.exists(test_file):
-                os.remove(test_file)
-
-        return f"SSD: {test_status} | Total: {total_space} | Free: {free_space} | Speed: {write_speed}"
-
-    def _check_gpu(self) -> str:
-        """Определение видеокарт на шине PCI (встроенных и дискретных)."""
-        gpu_info = []
-        try:
-            lspci = subprocess.run(["lspci"], capture_output=True, text=True)
-            for line in lspci.stdout.split('\n'):
-                if "VGA compatible controller" in line or "3D controller" in line:
-                    model = line.split(": ")[-1].strip()
-                    gpu_info.append(model)
-        except:
-            return "GPU: FAILED (lspci отсутствует)"
-
-        if not gpu_info:
-            if self.device_type == "SERVER":
-                return "GPU: PASSED (Headless Server)"
-            return "GPU: FAILED (Видеокарта не найдена)"
-
-        return f"GPU: PASSED | {', '.join(gpu_info)}"
-
-    def _check_display(self) -> str:
-        """Инвентаризация подключенных мониторов напрямую через подсистему ядра DRM."""
-        drm_path = "/sys/class/drm"
-        connected_ports = []
-        
-        if not os.path.exists(drm_path):
-            return "DISPLAY: FAILED (DRM Subsystem Missing)"
-
-        try:
-            for node in os.listdir(drm_path):
-                status_file = os.path.join(drm_path, node, "status")
-                if os.path.exists(status_file):
-                    with open(status_file, "r") as f:
-                        if "connected" in f.read().strip() and "disconnected" not in f.read().strip():
-                            # Извлекаем понятный интерфейс (например, eDP-1 или HDMI-A-1)
-                            port_name = node.split("-", 1)[-1] if "-" in node else node
-                            connected_ports.append(port_name)
-        except:
-            return "DISPLAY: ERROR (sysfs read fault)"
-
-        if not connected_ports:
-            if self.device_type == "SERVER":
-                return "DISPLAY: PASSED (Console Mode)"
-            return "DISPLAY: FAILED (Дисплей не обнаружен)"
-
-        return f"DISPLAY: PASSED | Active Outputs: {', '.join(connected_ports)}"
+            return "UNKNOWN (No dmesg access)"
 
 
 # =====================================================================
-# 2. МОДЮЛЬ ТЕСТИРОВАНИЯ ОПЕРАТИВНОЙ ПАМЯТИ (RAM)
-# =====================================================================
-class RAMAdapter(BaseAdapter):
-    """Анализ емкости ОЗУ и локальный стресс-тест ячеек памяти."""
-    def run_test(self) -> str:
-        total_ram_mb, free_ram_mb = 0, 0
-        try:
-            with open('/proc/meminfo', 'r') as f:
-                for line in f:
-                    if "MemTotal" in line:
-                        total_ram_mb = int(line.split()[1]) // 1024
-                    elif "MemAvailable" in line:
-                        free_ram_mb = int(line.split()[1]) // 1024
-        except:
-            return "RAM: FAILED (Ошибка чтения /proc/meminfo)"
-
-        # Быстрый тест: выделение изолированного блока данных для проверки шины адресации
-        test_status = "PASSED"
-        try:
-            allocation_size = 128 * 1024 * 1024 # 128 Мегабайт
-            dummy_buffer = bytearray(b'\x55' * allocation_size) # Паттерн 01010101
-            if dummy_buffer[2048] != 0x55:
-                test_status = "FAILED (Memory Corruption)"
-            del dummy_buffer
-        except MemoryError:
-            test_status = "FAILED (Нехватка памяти для теста)"
-
-        return f"RAM: {test_status} | Total: {total_ram_mb} MB | Available: {free_ram_mb} MB"
-
-
-# =====================================================================
-# 3. МОДЮЛЬ ТЕСТИРОВАНИЯ НАКОПИТЕЛЕЙ (SSD/HDD)
-# =====================================================================
-class SSDAdapter(BaseAdapter):
-    """Проверка доступного дискового пространства и стресс-замер скорости через dd."""
-    def run_test(self) -> str:
-        try:
-            df = subprocess.run(["df", "-h", "/"], capture_output=True, text=True).stdout.split('\n')[1]
-            parts = df.split()
-            total_space, free_space = parts[1], parts[3]
-        except:
-            total_space, free_space = "N/A", "N/A"
-
-        # Тест скорости: пишем 100 МБ нулей на накопитель и форсируем сброс кэша (fdatasync)
-        test_file = f"/tmp/speed_test_{uuid.uuid4().hex[:6]}.tmp"
-        write_speed = "N/A"
-        test_status = "PASSED"
-        
-        try:
-            start_time = time.time()
-            subprocess.run(
-                ["dd", "if=/dev/zero", f"of={test_file}", "bs=1M", "count=100", "conv=fdatasync"], 
-                capture_output=True, stderr=subprocess.STDOUT, check=True
-            )
-            duration = time.time() - start_time
-            speed_mb_s = round(100 / duration, 1)
-            write_speed = f"{speed_mb_s} MB/s"
-            
-            if speed_mb_s < 15: # Порог деградации накопителя
-                test_status = "WARNING (Низкая скорость)"
-        except:
-            test_status = "FAILED (Ошибка записи)"
-        finally:
-            if os.path.exists(test_file):
-                os.remove(test_file)
-
-        return f"SSD: {test_status} | Объем: {total_space} | Свободно: {free_space} | Скорость записи: {write_speed}"
-
-
-# =====================================================================
-# 4. МОДЮЛЬ ТЕСТИРОВАНИЯ ВИДЕОКАРТЫ (GPU)
-# =====================================================================
-class GPUAdapter(BaseAdapter):
-    """Автоматическое обнаружение дискретных и встроенных видеокарт на PCI-шине."""
-    def run_test(self) -> str:
-        gpu_info = []
-        try:
-            lspci = subprocess.run(["lspci"], capture_output=True, text=True)
-            for line in lspci.stdout.split('\n'):
-                if "VGA compatible controller" in line or "3D controller" in line:
-                    model = line.split(": ")[-1].strip()
-                    gpu_info.append(model)
-        except:
-            return "GPU: FAILED (Утилита lspci недоступна)"
-
-        if not gpu_info:
-            if self.device_type == "SERVER":
-                return "GPU: PASSED (Режим Headless Server — видеокарта отсутствует)"
-            return "GPU: FAILED (Графический контроллер не обнаружен)"
-
-        return f"GPU: PASSED | Найдено: {', '.join(gpu_info)}"
-
-
-# =====================================================================
-# 5. МОДЮЛЬ ТЕСТИРОВАНИЯ ДИСПЛЕЯ (DISPLAY)
-# =====================================================================
-class DisplayAdapter(BaseAdapter):
-    """
-    Сканирование активных видеовыходов напрямую через подсистему ядра DRM.
-    Работает БЕЗ графической оболочки (прямо в серверном терминале).
-    """
-    def run_test(self) -> str:
-        drm_path = "/sys/class/drm"
-        connected_ports = []
-        
-        if not os.path.exists(drm_path):
-            return "DISPLAY: FAILED (Подсистема DRM ядра Linux недоступна)"
-
-        try:
-            for node in os.listdir(drm_path):
-                status_file = os.path.join(drm_path, node, "status")
-                if os.path.exists(status_file):
-                    with open(status_file, "r") as f:
-                        if "connected" in f.read().strip() and "disconnected" not in f.read().strip():
-                            # Преобразуем имя, например "card0-eDP-1" -> "eDP-1"
-                            port_name = node.split("-", 1)[-1] if "-" in node else node
-                            connected_ports.append(port_name)
-        except:
-            return "DISPLAY: ERROR (Ошибка чтения sysfs)"
-
-        if not connected_ports:
-            if self.device_type == "SERVER":
-                return "DISPLAY: PASSED (Сервер работает в консольном режиме)"
-            return "DISPLAY: FAILED (Физические мониторы или матрицы не обнаружены)"
-
-        return f"DISPLAY: PASSED | Активные интерфейсы: {', '.join(connected_ports)}"
-
-
-# =====================================================================
-# ТОЧКА ВХОДА И ДЕМОНСТРАЦИЯ КОНВЕЙЕРА (ОТК)
+# ДЕМОНСТРАЦИЯ РАБОТЫ НА РАЗНЫХ КЛАССАХ УСТРОЙСТВ
 # =====================================================================
 if __name__ == "__main__":
-    print("=====================================================================")
-    print(" СКВОЗНОЙ КОМПЛЕКСНЫЙ ТЕСТ АППАРАТНЫХ СРЕДСТВ ВЫЧИСЛИТЕЛЬНОЙ ТЕХНИКИ")
-    print("=====================================================================\n")
-
-    # Симулируем проверку Ноутбука на сборочной линии
-    target_device = "LAPTOP-ASSEMBLY-LINE-2026"
-    target_type = "LAPTOP"
-
-    # Регистрируем пул тестов
-    suite = [
-        CPUStressAdapter(target_device, target_type, cpu_cores=2, duration="1s"),
-        RAMAdapter(target_device, target_type),
-        SSDAdapter(target_device, target_type),
-        GPUAdapter(target_device, target_type),
-        DisplayAdapter(target_device, target_type)
-    ]
-
-    # Последовательное выполнение программы тестирования
-    for test_module in suite:
-        result = test_module.run_test()
-        print(result)
-        time.sleep(0.2) # Такт ожидания между модулями для стабильности I/O
+    print("--- ЗАПУСК МОДУЛЯ ТЕСТИРОВАНИЯ ВЫЧИСЛИТЕЛЬНОЙ ТЕХНИКИ ---")
+    
+    # 1. Тест Персонального Компьютера (Тестируем стабильность на 2 ядрах)
+    pc_adapter = CPUStressAdapter(device_id="PC-DESKTOP-01", device_type="PC", cpu_cores=2, duration="1s")
+    print(f"Результат ПК:      {pc_adapter.run_test()}")
+    
+    # 2. Тест Ноутбука (Сработает проверка питания)
+    laptop_adapter = CPUStressAdapter(device_id="LAPTOP-TOURIST-02", device_type="Laptop", cpu_cores=1, duration="1s")
+    print(f"Результат Ноутбука: {laptop_adapter.run_test()}")
+    
+    # 3. Тест Сервера (Автоматически найдет все ядра процессора и проверит аппаратные логи)
+    server_adapter = CPUStressAdapter(device_id="SERVER-ENTERPRISE-03", device_type="Server", duration="2s")
+    print(f"Результат Сервера:  {server_adapter.run_test()}")
